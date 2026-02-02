@@ -344,7 +344,8 @@
             currentAssistantMessage = null;
             sendBtn.disabled = false;
             messageInput.disabled = false;
-            messageInput.focus();
+            // Delayed focus (some browsers block immediate focus)
+            setTimeout(() => messageInput.focus(), 100);
         }
         
         function sendMessage() {

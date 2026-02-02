@@ -105,6 +105,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                     return;
                                 }
                             }
+                            // Always send done signal to unlock client input
+                            let done = serde_json::json!({ "done": true });
+                            let _ = sender.send(Message::Text(done.to_string().into())).await;
                         }
                         Err(e) => {
                             let error = serde_json::json!({
