@@ -47,6 +47,35 @@
             font-weight: 600;
             color: var(--accent);
         }
+
+        #session-bar {
+            padding: 0.5rem 1rem;
+            background: var(--bg-secondary);
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            gap: 1rem;
+            font-size: 0.875rem;
+            color: var(--text-secondary);
+        }
+
+        #session-bar .caption {
+            flex: 1;
+        }
+
+        #clear-btn {
+            padding: 0.35rem 0.75rem;
+            background: transparent;
+            color: var(--text-secondary);
+            border: 1px solid var(--border);
+            border-radius: 0.5rem;
+            cursor: pointer;
+        }
+
+        #clear-btn:hover {
+            border-color: var(--accent);
+            color: var(--accent);
+        }
         
         #status {
             font-size: 0.875rem;
@@ -227,6 +256,11 @@
         <span id="status" class="connecting">Verbinde...</span>
     </header>
     
+    <div id="session-bar">
+        <div class="caption" id="session-caption">Session lädt…</div>
+        <button id="clear-btn">Clear</button>
+    </div>
+
     <div id="chat-container"></div>
     
     <div id="input-container">
@@ -245,11 +279,38 @@
         const messageInput = document.getElementById('message-input');
         const sendBtn = document.getElementById('send-btn');
         const statusEl = document.getElementById('status');
+        const sessionCaption = document.getElementById('session-caption');
+        const clearBtn = document.getElementById('clear-btn');
         
         let ws = null;
+        let hankServer = null;
         let currentAssistantMessage = null;
         let isStreaming = false;
         
+        async function loadConfig() {
+            const res = await fetch('/config');
+            const data = await res.json();
+            hankServer = data.hank_server;
+        }
+
+        async function loadHistory() {
+            if (!hankServer) return;
+            const res = await fetch(`${hankServer}/messages?since=0`);
+            const items = await res.json();
+            chatContainer.innerHTML = '';
+            items.forEach((entry) => {
+                addMessage(entry.role, entry.content);
+            });
+
+            if (items.length > 0) {
+                const last = items[items.length - 1];
+                const ts = new Date(last.timestamp).toLocaleString();
+                sessionCaption.textContent = `Session geladen: ${ts}`;
+            } else {
+                sessionCaption.textContent = 'Session leer';
+            }
+        }
+
         function connect() {
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
@@ -362,9 +423,17 @@
             
             ws.send(JSON.stringify({ message }));
         }
+
+        async function clearSession() {
+            if (!hankServer) return;
+            await fetch(`${hankServer}/messages/clear`, { method: 'POST' });
+            chatContainer.innerHTML = '';
+            sessionCaption.textContent = 'Session leer';
+        }
         
         // Event listeners
         sendBtn.addEventListener('click', sendMessage);
+        clearBtn.addEventListener('click', clearSession);
         
         messageInput.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
@@ -380,6 +449,7 @@
         });
         
         // Start connection
+        loadConfig().then(() => loadHistory());
         connect();
     </script>
 </body>

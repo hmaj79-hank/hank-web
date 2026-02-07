@@ -45,6 +45,7 @@ async fn main() {
     let app = Router::new()
         .route("/", get(index_handler))
         .route("/ws", get(ws_handler))
+        .route("/config", get(config_handler))
         .route("/health", get(health_handler))
         .layer(CorsLayer::permissive())
         .with_state(state);
@@ -60,8 +61,19 @@ async fn health_handler() -> impl IntoResponse {
     "OK"
 }
 
+#[derive(Serialize)]
+struct ConfigResponse {
+    hank_server: String,
+}
+
 async fn index_handler() -> Html<&'static str> {
     Html(include_str!("../static/index.html"))
+}
+
+async fn config_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    axum::Json(ConfigResponse {
+        hank_server: state.hank_server.clone(),
+    })
 }
 
 async fn ws_handler(
