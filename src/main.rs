@@ -8,14 +8,18 @@ use axum::{
     Router,
 };
 use futures::{SinkExt, StreamExt};
+use oc_gateway_client::client::GatewayClient;
 use serde::{Deserialize, Serialize};
 use std::{env, sync::Arc};
+use tokio::sync::{mpsc, Mutex};
 use tower_http::cors::CorsLayer;
 use tracing_subscriber;
 
 #[derive(Clone)]
 struct AppState {
-    hank_server: String,
+    gateway_url: String,
+    gateway_token: String,
+    gateway_client: Arc<Mutex<Option<GatewayClient>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,13 +38,29 @@ struct ChatResponse {
 async fn main() {
     tracing_subscriber::fmt::init();
 
-    let hank_server = env::var("HANK_SERVER")
-        .unwrap_or_else(|_| "http://localhost:8080".to_string());
+    let gateway_url = env::var("OC_WS_URL")
+        .unwrap_or_else(|_| "ws://localhost:18789".to_string());
+    let gateway_token = env::var("OC_TOKEN")
+        .unwrap_or_else(|_| "f8f648f9c98b67bf6322840403d88544de684f113524575f".to_string());
     
     println!("🌐 Hank Web starting...");
-    println!("📡 Backend: {}", hank_server);
+    println!("📡 Gateway: {}", gateway_url);
 
-    let state = Arc::new(AppState { hank_server });
+    let state = Arc::new(AppState {
+        gateway_url: gateway_url.clone(),
+        gateway_token: gateway_token.clone(),
+        gateway_client: Arc::new(Mutex::new(None)),
+    });
+
+    // Initialize gateway client
+    tokio::spawn({
+        let state = state.clone();
+        async move {
+            if let Err(e) = init_gateway_client(&state).await {
+                eprintln!("⚠️  Gateway init failed: {}", e);
+            }
+        }
+    });
 
     let app = Router::new()
         .route("/", get(index_handler))
@@ -57,13 +77,43 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
+async fn init_gateway_client(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
+    let (pair_tx, mut pair_rx) = mpsc::channel(1);
+    
+    let mut client = GatewayClient::new(&state.gateway_url)
+        .token(&state.gateway_token)
+        .client_id("hank-web")
+        .client_mode("web")
+        .pair_notifier(pair_tx);
+
+    println!("🔌 Connecting to Gateway...");
+    client.connect().await?;
+    
+    // Check for pairing request
+    if let Ok(device_id) = pair_rx.try_recv() {
+        println!("⚠️  Device pairing required!");
+        println!("   Run: openclaw devices approve {}", device_id);
+        println!("   Waiting for approval...");
+        // In production, you'd want to handle this more gracefully
+    }
+
+    if let Some(session_key) = &client.main_session_key {
+        println!("✅ Connected! Session: {}", session_key);
+    } else {
+        println!("⚠️  Connected but no session key (pairing pending?)");
+    }
+
+    *state.gateway_client.lock().await = Some(client);
+    Ok(())
+}
+
 async fn health_handler() -> impl IntoResponse {
     "OK"
 }
 
 #[derive(Serialize)]
 struct ConfigResponse {
-    hank_server: String,
+    gateway_url: String,
 }
 
 async fn index_handler() -> Html<&'static str> {
@@ -72,7 +122,7 @@ async fn index_handler() -> Html<&'static str> {
 
 async fn config_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     axum::Json(ConfigResponse {
-        hank_server: state.hank_server.clone(),
+        gateway_url: state.gateway_url.clone(),
     })
 }
 
@@ -94,44 +144,49 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 Err(_) => continue,
             };
 
-            // Send to hank-rest
-            let client = reqwest::Client::new();
-            let url = format!("{}/chat", state.hank_server);
-            
-            match client
-                .post(&url)
-                .json(&serde_json::json!({ "message": request.message }))
-                .send()
-                .await
-            {
-                Ok(response) => {
-                    // Get full response text and parse line by line
-                    match response.text().await {
-                        Ok(body) => {
-                            for line in body.lines() {
-                                if line.trim().is_empty() {
-                                    continue;
-                                }
-                                // Forward to WebSocket client
-                                if sender.send(Message::Text(line.to_string().into())).await.is_err() {
-                                    return;
-                                }
-                            }
-                            // Always send done signal to unlock client input
-                            let done = serde_json::json!({ "done": true });
-                            let _ = sender.send(Message::Text(done.to_string().into())).await;
-                        }
-                        Err(e) => {
-                            let error = serde_json::json!({
-                                "error": format!("Read error: {}", e)
-                            });
-                            let _ = sender.send(Message::Text(error.to_string().into())).await;
+            // Get gateway client
+            let mut client_lock = state.gateway_client.lock().await;
+            let client = match client_lock.as_mut() {
+                Some(c) => c,
+                None => {
+                    let error = serde_json::json!({
+                        "error": "Gateway not connected"
+                    });
+                    let _ = sender.send(Message::Text(error.to_string().into())).await;
+                    continue;
+                }
+            };
+
+            let session_key = match &client.main_session_key {
+                Some(key) => key.clone(),
+                None => {
+                    let error = serde_json::json!({
+                        "error": "No session key (device pairing pending?)"
+                    });
+                    let _ = sender.send(Message::Text(error.to_string().into())).await;
+                    continue;
+                }
+            };
+
+            // Send chat message
+            match client.chat(&request.message, &session_key).await {
+                Ok(mut rx) => {
+                    // Stream response chunks (plain strings)
+                    while let Some(chunk) = rx.recv().await {
+                        let response = serde_json::json!({
+                            "content": chunk
+                        });
+                        if sender.send(Message::Text(response.to_string().into())).await.is_err() {
+                            return;
                         }
                     }
+                    // Send done signal
+                    let done = serde_json::json!({ "done": true });
+                    let _ = sender.send(Message::Text(done.to_string().into())).await;
                 }
                 Err(e) => {
                     let error = serde_json::json!({
-                        "error": format!("Connection error: {}", e)
+                        "error": format!("Chat failed: {}", e)
                     });
                     let _ = sender.send(Message::Text(error.to_string().into())).await;
                 }
