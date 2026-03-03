@@ -283,34 +283,9 @@
         const clearBtn = document.getElementById('clear-btn');
         
         let ws = null;
-        let hankServer = null;
         let currentAssistantMessage = null;
         let isStreaming = false;
         
-        async function loadConfig() {
-            const res = await fetch('/config');
-            const data = await res.json();
-            hankServer = data.hank_server;
-        }
-
-        async function loadHistory() {
-            if (!hankServer) return;
-            const res = await fetch(`${hankServer}/messages?since=0`);
-            const items = await res.json();
-            chatContainer.innerHTML = '';
-            items.forEach((entry) => {
-                addMessage(entry.role, entry.content);
-            });
-
-            if (items.length > 0) {
-                const last = items[items.length - 1];
-                const ts = new Date(last.timestamp).toLocaleString();
-                sessionCaption.textContent = `Session geladen: ${ts}`;
-            } else {
-                sessionCaption.textContent = 'Session leer';
-            }
-        }
-
         function connect() {
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
@@ -341,6 +316,17 @@
                     if (data.error) {
                         addMessage('error', data.error);
                         finishStreaming();
+                        return;
+                    }
+                    
+                    // Handle history messages
+                    if (data.type === 'history') {
+                        addMessage(data.role, data.content);
+                        return;
+                    }
+                    
+                    if (data.type === 'history_done') {
+                        sessionCaption.textContent = 'Session geladen';
                         return;
                     }
                     
@@ -424,9 +410,7 @@
             ws.send(JSON.stringify({ message }));
         }
 
-        async function clearSession() {
-            if (!hankServer) return;
-            await fetch(`${hankServer}/messages/clear`, { method: 'POST' });
+        function clearSession() {
             chatContainer.innerHTML = '';
             sessionCaption.textContent = 'Session leer';
         }
@@ -449,7 +433,6 @@
         });
         
         // Start connection
-        loadConfig().then(() => loadHistory());
         connect();
     </script>
 </body>

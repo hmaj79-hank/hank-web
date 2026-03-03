@@ -147,8 +147,72 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
+async fn send_session_history(
+    sender: &mut futures::stream::SplitSink<WebSocket, Message>,
+    state: &AppState,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut client_lock = state.gateway_client.lock().await;
+    let client = match client_lock.as_mut() {
+        Some(c) => c,
+        None => return Ok(()), // Gateway not connected yet
+    };
+
+    let session_key = "agent:main:rest";
+    
+    // Request session history from gateway
+    let result = client.request(
+        "sessions.preview",
+        serde_json::json!({
+            "sessionKey": session_key,
+            "limit": 50
+        })
+    ).await?;
+
+    // Parse and send history messages
+    if let Some(messages) = result.get("messages").and_then(|m| m.as_array()) {
+        for msg in messages {
+            if let (Some(role), Some(content)) = (
+                msg.get("role").and_then(|r| r.as_str()),
+                msg.get("content").and_then(|c| c.as_array())
+            ) {
+                // Extract text from content blocks
+                let text = content.iter()
+                    .filter_map(|block| {
+                        if block.get("type")?.as_str()? == "text" {
+                            block.get("text")?.as_str()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("");
+
+                if !text.is_empty() {
+                    let history_msg = serde_json::json!({
+                        "type": "history",
+                        "role": role,
+                        "content": text
+                    });
+                    sender.send(Message::Text(history_msg.to_string().into())).await?;
+                }
+            }
+        }
+    }
+
+    // Send history-end marker
+    let done = serde_json::json!({ "type": "history_done" });
+    sender.send(Message::Text(done.to_string().into())).await?;
+
+    Ok(())
+}
+
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
+
+    // Send session history on connect
+    if let Err(e) = send_session_history(&mut sender, &state).await {
+        eprintln!("⚠️  Failed to send session history: {}", e);
+    }
 
     while let Some(Ok(msg)) = receiver.next().await {
         if let Message::Text(text) = msg {
