@@ -82,8 +82,8 @@ async fn init_gateway_client(state: &AppState) -> Result<(), Box<dyn std::error:
     
     let mut client = GatewayClient::new(&state.gateway_url)
         .token(&state.gateway_token)
-        .client_id("hank-web")
-        .client_mode("web")
+        .client_id("cli")
+        .client_mode("cli")
         .pair_notifier(pair_tx);
 
     println!("🔌 Connecting to Gateway...");
