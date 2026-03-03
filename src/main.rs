@@ -10,16 +10,19 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use oc_gateway_client::client::GatewayClient;
 use serde::{Deserialize, Serialize};
-use std::{env, sync::Arc};
+use std::{env, path::PathBuf, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
 use tokio::sync::{mpsc, Mutex};
 use tower_http::cors::CorsLayer;
 use tracing_subscriber;
+
+mod persist;
 
 #[derive(Clone)]
 struct AppState {
     gateway_url: String,
     gateway_token: String,
     gateway_client: Arc<Mutex<Option<GatewayClient>>>,
+    message_log: PathBuf,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,13 +46,19 @@ async fn main() {
     let gateway_token = env::var("OC_TOKEN")
         .unwrap_or_else(|_| "f8f648f9c98b67bf6322840403d88544de684f113524575f".to_string());
     
+    let message_log = env::var("HANK_REST_MESSAGES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| persist::default_path());
+    
     println!("🌐 Hank Web starting...");
     println!("📡 Gateway: {}", gateway_url);
+    println!("💾 Message log: {}", message_log.display());
 
     let state = Arc::new(AppState {
         gateway_url: gateway_url.clone(),
         gateway_token: gateway_token.clone(),
         gateway_client: Arc::new(Mutex::new(None)),
+        message_log,
     });
 
     // Initialize gateway client
@@ -114,6 +123,7 @@ async fn health_handler() -> impl IntoResponse {
 #[derive(Serialize)]
 struct ConfigResponse {
     gateway_url: String,
+    hank_server: String,
 }
 
 async fn index_handler() -> Html<&'static str> {
@@ -121,8 +131,12 @@ async fn index_handler() -> Html<&'static str> {
 }
 
 async fn config_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let hank_server = env::var("HANK_REST_URL")
+        .unwrap_or_else(|_| "http://localhost:8080".to_string());
+    
     axum::Json(ConfigResponse {
         gateway_url: state.gateway_url.clone(),
+        hank_server,
     })
 }
 
@@ -144,6 +158,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 Err(_) => continue,
             };
 
+            // Log user message
+            log_message(&state, "user", &request.message).await;
+
             // Get gateway client
             let mut client_lock = state.gateway_client.lock().await;
             let client = match client_lock.as_mut() {
@@ -157,22 +174,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 }
             };
 
-            let session_key = match &client.main_session_key {
-                Some(key) => key.clone(),
-                None => {
-                    let error = serde_json::json!({
-                        "error": "No session key (device pairing pending?)"
-                    });
-                    let _ = sender.send(Message::Text(error.to_string().into())).await;
-                    continue;
-                }
-            };
+            // Use shared session with hank-rest
+            let session_key = "agent:main:rest".to_string();
 
             // Send chat message
             match client.chat(&request.message, &session_key).await {
                 Ok(mut rx) => {
                     // Stream response chunks (plain strings)
+                    let mut full_response = String::new();
                     while let Some(chunk) = rx.recv().await {
+                        full_response.push_str(&chunk);
                         let response = serde_json::json!({
                             "content": chunk
                         });
@@ -180,6 +191,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                             return;
                         }
                     }
+                    
+                    // Log assistant response
+                    log_message(&state, "assistant", &full_response).await;
+                    
                     // Send done signal
                     let done = serde_json::json!({ "done": true });
                     let _ = sender.send(Message::Text(done.to_string().into())).await;
@@ -192,5 +207,22 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 }
             }
         }
+    }
+}
+
+async fn log_message(state: &AppState, role: &str, content: &str) {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    
+    let entry = persist::MessageEntry {
+        role: role.to_string(),
+        content: content.to_string(),
+        timestamp,
+    };
+    
+    if let Err(e) = persist::append_message(&state.message_log, &entry) {
+        eprintln!("⚠️  Failed to log message: {}", e);
     }
 }
