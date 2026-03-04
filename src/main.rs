@@ -157,7 +157,7 @@ async fn send_session_history(
         None => return Ok(()), // Gateway not connected yet
     };
 
-    let session_key = "agent:main:rest";
+    let session_key = "agent:main:web";
     
     // Request session history from gateway
     let result = client.request(
@@ -239,7 +239,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             };
 
             // Use shared session with hank-rest
-            let session_key = "agent:main:rest".to_string();
+            let session_key = "agent:main:web".to_string();
 
             // Send chat message
             match client.chat(&request.message, &session_key).await {
